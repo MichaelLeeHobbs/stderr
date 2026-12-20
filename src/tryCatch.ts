@@ -1,6 +1,6 @@
 import { stderr } from './stderr';
 import { StdError } from './StdError';
-import { isString } from './types';
+import { isInstanceOf, isString } from './types';
 import { safeGet } from './utils';
 
 type CaptureStackTrace = (target: object, ctor?: unknown) => void;
@@ -41,9 +41,9 @@ type TryCatchReturn<T, E> = [T] extends [never] ? Result<T, E> : T extends Promi
  * error as `cause` and the mapError failure as `mapErrorFailure`; tryCatch never throws or rejects.
  *
  * The function automatically detects the input type:
- * - Sync function: Returns `Result<T, E>` immediately.
- * - Async function: Returns `Promise<Result<Unwrapped<T>, E>>`.
- * - Raw Promise: Returns `Promise<Result<T, E>>`.
+ * - Sync function: Returns `Result<T, E | StdError>` immediately.
+ * - Async function: Returns `Promise<Result<Unwrapped<T>, E | StdError>>`.
+ * - Raw Promise: Returns `Promise<Result<T, E | StdError>>`.
  *
  * This follows the Result Pattern (Rule 6.2) and ensures consistent error handling.
  *
@@ -51,7 +51,7 @@ type TryCatchReturn<T, E> = [T] extends [never] ? Result<T, E> : T extends Promi
  * @template E - The type of the custom error (only when mapError is provided).
  * @param fn - The function to execute or the raw Promise to await.
  * @param mapError - Optional function to transform StdError into custom type E.
- * @returns Result<T, E> or Promise<Result<T, E>>.
+ * @returns Result<T, E | StdError> or Promise<Result<T, E | StdError>>.
  *
  * @example
  * // 1. Sync function - returns Result immediately
@@ -79,41 +79,44 @@ type TryCatchReturn<T, E> = [T] extends [never] ? Result<T, E> : T extends Promi
 // Overload 0: Handle functions returning `any` (JSON.parse, untyped libraries)
 // Without it `() => any` matches the async overload 3, typing a sync call as Promise<Result> | Result.
 // `0 extends 1 & T` is true only for `any`; for any other T the parameter is `never` and the overload is skipped.
-export function tryCatch<T, E = StdError>(fn: 0 extends 1 & T ? () => T : never, mapError?: (normalizedError: StdError) => E): Result<T, E>;
+export function tryCatch<T, E = StdError>(fn: 0 extends 1 & T ? () => T : never, mapError?: (normalizedError: StdError) => E): Result<T, E | StdError>;
 
 // Overload 1: Handle sync functions that never return (always throw)
 // Must come before async overload because `never` is assignable to `Promise<T>`
 // Uses `T` parameter for compatibility when caller specifies two type parameters
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-export function tryCatch<T, E = StdError>(fn: () => never, mapError?: (normalizedError: StdError) => E): Result<never, E>;
+export function tryCatch<T, E = StdError>(fn: () => never, mapError?: (normalizedError: StdError) => E): Result<never, E | StdError>;
 
 // Overload 2: Handle raw Promises and other thenables (e.g. tryCatch(Promise.resolve(1)))
-export function tryCatch<T, E = StdError>(fn: PromiseLike<T>, mapError?: (normalizedError: StdError) => E): Promise<Result<T, E>>;
+export function tryCatch<T, E = StdError>(fn: PromiseLike<T>, mapError?: (normalizedError: StdError) => E): Promise<Result<T, E | StdError>>;
 
 // Overload 3: Handle async functions with explicit unwrapped type T
 // This allows tryCatch<MyType>(async () => ...) to work correctly
-export function tryCatch<T, E = StdError>(fn: () => PromiseLike<T>, mapError?: (normalizedError: StdError) => E): Promise<Result<T, E>>;
+export function tryCatch<T, E = StdError>(fn: () => PromiseLike<T>, mapError?: (normalizedError: StdError) => E): Promise<Result<T, E | StdError>>;
 
 // Overload 4: Handle Functions (Sync or Async with inferred types)
 // This overload supports explicit generics like tryCatch<number, CustomError>(() => throw ...)
-export function tryCatch<T, E = StdError>(fn: () => T, mapError?: (normalizedError: StdError) => E): TryCatchReturn<T, E>;
+export function tryCatch<T, E = StdError>(fn: () => T, mapError?: (normalizedError: StdError) => E): TryCatchReturn<T, E | StdError>;
 
 // Implementation
-export function tryCatch<T, E = StdError>(fn: PromiseLike<T> | (() => T), mapError?: (normalizedError: StdError) => E): Result<T, E> | Promise<Result<T, E>> {
+export function tryCatch<T, E = StdError>(
+    fn: PromiseLike<T> | (() => T),
+    mapError?: (normalizedError: StdError) => E
+): Result<T, E | StdError> | Promise<Result<T, E | StdError>> {
     const succeed = (v: T): Success<T> => ({ ok: true, value: v, error: null });
 
     // `hideFrom` is the innermost library frame: a value thrown without a stack gets a stack that starts at its caller
-    const fail = (e: unknown, hideFrom: unknown): Failure<E> => {
+    const fail = (e: unknown, hideFrom: unknown): Failure<E | StdError> => {
         const normalized = stderr(e);
         if (!isString(safeGet(e, 'stack')) && typeof captureStackTrace === 'function') captureStackTrace(normalized, hideFrom);
-        if (!mapError) return { ok: false, value: null, error: normalized as unknown as E };
+        if (!mapError) return { ok: false, value: null, error: normalized };
         try {
             return { ok: false, value: null, error: mapError(normalized) };
         } catch (mapErr) {
             // tryCatch always returns a Result, even when mapError itself throws. The error is then a
             // StdError (NOT E): the original error as `cause`, the mapError failure as `mapErrorFailure`.
             const mapFailure = new StdError('mapError threw while mapping an error', { cause: normalized, mapErrorFailure: stderr(mapErr) });
-            return { ok: false, value: null, error: mapFailure as unknown as E };
+            return { ok: false, value: null, error: mapFailure };
         }
     };
 
@@ -121,15 +124,23 @@ export function tryCatch<T, E = StdError>(fn: PromiseLike<T> | (() => T), mapErr
         // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
         const result = typeof fn === 'function' ? (fn as Function)() : fn;
 
-        // Check if the result is a Promise
-        // Promise.resolve() adopts any thenable, so a then() that does not return a Promise still works
-        if (result && typeof result.then === 'function') {
-            const failAsync = (e: unknown): Failure<E> => fail(e, failAsync);
-            return Promise.resolve(result).then(succeed, failAsync) as Promise<Result<T, E>>;
+        // Read a thenable's method once. A native Promise may shadow then, so use
+        // its intrinsic method to observe the actual settlement in that case.
+        const then = isInstanceOf(result, Promise) ? Promise.prototype.then : result?.then;
+        if (typeof then === 'function') {
+            const failAsync = (e: unknown): Failure<E | StdError> => fail(e, failAsync);
+            // A fresh wrapper keeps adoption asynchronous and prevents Promise.resolve
+            // from returning an input Promise with an overridden then method.
+            const adopted = Promise.resolve<T>({
+                then(resolve, reject) {
+                    return Reflect.apply(then, result, [resolve, reject]);
+                },
+            });
+            return adopted.then(succeed, failAsync);
         }
 
-        return succeed(result as T) as Result<T, E>;
+        return succeed(result as T);
     } catch (error) {
-        return fail(error, tryCatch) as Result<T, E>;
+        return fail(error, tryCatch);
     }
 }

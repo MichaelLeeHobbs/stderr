@@ -3,6 +3,9 @@
 import { ErrorRecord, ErrorShape, isArray, isErrorLike, isErrorShaped, isInstanceOf, isObject, isPrimitive, isString, isSymbol } from './types';
 import {
     addMarker,
+    arrayPrefix,
+    takeItems,
+    UNREADABLE,
     boundKeys,
     buildExcludeKeys,
     checkDepthLimit,
@@ -329,10 +332,10 @@ const formatErrorsUnguarded = (errors: unknown, depth: number, ctx: WalkContext)
     const formatItem = (label: string, value: unknown) =>
         `${indent}  ${label}: ${isErrorShaped(value) ? formatError(value, depth, ctx) : formatValue(value, depth, ctx)}`;
 
-    const list = isInstanceOf(errors, Set) ? Array.from(errors.values()) : isArray(errors) ? errors : undefined;
+    const list = isInstanceOf(errors, Set) ? takeItems(errors.values(), ctx.maxArrayLength) : isArray(errors) ? errors : undefined;
     if (list) {
         if (list.length === 0) return '[]';
-        const items = list.slice(0, ctx.maxArrayLength).map((err, idx) => formatItem(`[${idx}]`, err));
+        const items = arrayPrefix(list, ctx.maxArrayLength).map((err, idx) => formatItem(`[${idx}]`, err));
         const cut = collectionTruncation(errors, ctx.maxArrayLength);
         if (cut) items.push(`${indent}  _truncated: '${cut}'`);
         return '[\n' + items.join('\n') + `\n${indent}]`;
@@ -340,11 +343,12 @@ const formatErrorsUnguarded = (errors: unknown, depth: number, ctx: WalkContext)
 
     // A Map of errors keyed by field
     if (isInstanceOf(errors, Map)) {
-        const entries = Array.from(errors.entries());
+        const size = errors.size;
+        const entries = takeItems(errors.entries(), ctx.maxProperties);
         if (entries.length === 0) return '{}';
-        const items = entries.slice(0, ctx.maxProperties).map(([key, value]) => formatItem(unknownToString(key), value));
-        if (entries.length > ctx.maxProperties) {
-            items.push(`${indent}  _truncated: 'Property count (${entries.length}) exceeds limit (${ctx.maxProperties}), showing first ${ctx.maxProperties}'`);
+        const items = entries.map(([key, value]) => formatItem(unknownToString(key), value));
+        if (size > ctx.maxProperties) {
+            items.push(`${indent}  _truncated: 'Property count (${size}) exceeds limit (${ctx.maxProperties}), showing first ${ctx.maxProperties}'`);
         }
         return '{\n' + items.join('\n') + `\n${indent}}`;
     }
@@ -395,7 +399,13 @@ const formatValueUnguarded = (value: unknown, depth: number, ctx: WalkContext): 
         if (isArray(value)) {
             // Summarized when long, or when listing it would show items past the limit (as toJSON() cuts them)
             if (value.length > Math.min(MAX_INLINE_ITEMS, ctx.maxArrayLength)) return `[Array(${value.length})]`;
-            return '[' + value.map(v => formatValue(v, depth + 1, ctx)).join(', ') + ']';
+            return (
+                '[' +
+                arrayPrefix(value, ctx.maxArrayLength)
+                    .map(v => formatValue(v, depth + 1, ctx))
+                    .join(', ') +
+                ']'
+            );
         }
 
         const keys = Object.keys(value);
@@ -459,7 +469,7 @@ const serializeError = (error: ErrorShape, depth: number, ctx: WalkContext): Err
             if (cut) cuts.push(cut);
         }
         // A long errors list is cut when serialized: mark it, as stderr() does
-        const errorsCut = isErrorsMap(errors) ? undefined : collectionTruncation(errors, ctx.maxArrayLength);
+        const errorsCut = isErrorsMap(errors) ? undefined : collectionTruncation(errors, isInstanceOf(errors, Map) ? ctx.maxProperties : ctx.maxArrayLength);
         addMarkers(result, keys, ctx, [truncated, errorsCut], cuts);
 
         return result;
@@ -477,8 +487,8 @@ const serializeErrors = (errors: unknown, depth: number, ctx: WalkContext): unkn
         // The items of a list or a map sit one level down, as in toString()
         if (isErrorsMap(errors)) return serializeObject(errors, depth, ctx, true);
         if (isArray(errors)) return serializeArray(errors, depth + 1, ctx, true);
-        if (isInstanceOf(errors, Set)) return serializeArray(Array.from(errors.values()), depth + 1, ctx, true);
-        if (isInstanceOf(errors, Map)) return serializeValue(errors, depth, ctx, true);
+        if (isInstanceOf(errors, Set)) return serializeArray(takeItems(errors.values(), ctx.maxArrayLength), depth + 1, ctx, true);
+        if (isInstanceOf(errors, Map)) return serializeMap(errors, depth, ctx, ctx.maxProperties);
         // A single error (AggregateError style) or other value is itself the item
         return serializeValue(errors, depth + 1, ctx, true);
     });
@@ -513,12 +523,6 @@ const newCut = (source: object, key: string, value: unknown, ctx: WalkContext): 
 /** Date, RegExp, Map and Set: objects whose state is not in own properties. */
 const isBuiltIn = (value: unknown): boolean => isInstanceOf(value, Date) || isInstanceOf(value, RegExp) || isInstanceOf(value, Map) || isInstanceOf(value, Set);
 
-/**
- * A value that cannot be read at all (a Proxy of a Date, Object.create(Map.prototype), a throwing Proxy trap)
- * becomes this marker instead of making toJSON()/toString() throw.
- */
-const UNREADABLE = '[Unreadable value]';
-
 const guarded = <T>(fn: () => T): T | string => {
     try {
         return fn();
@@ -534,7 +538,7 @@ const serializeArray = (value: unknown[], itemDepth: number, ctx: WalkContext, l
     const marker = ctx.tracker.enter(value);
     if (marker) return marker;
     try {
-        return value.slice(0, ctx.maxArrayLength).map(item => serializeValue(item, itemDepth, ctx, lenient));
+        return arrayPrefix(value, ctx.maxArrayLength).map(item => serializeValue(item, itemDepth, ctx, lenient));
     } finally {
         ctx.tracker.leave(value);
     }
@@ -569,21 +573,24 @@ const serializeValueUnguarded = (value: unknown, depth: number, ctx: WalkContext
     // Arrays
     if (isArray(value)) return serializeArray(value, depth + 1, ctx, lenient);
 
-    if (!isInstanceOf(value, Map) && !isInstanceOf(value, Set)) return serializeObject(value, depth, ctx, false);
+    if (isInstanceOf(value, Map)) return serializeMap(value, depth, ctx, ctx.maxArrayLength);
+    if (!isInstanceOf(value, Set)) return serializeObject(value, depth, ctx, false);
 
     const marker = ctx.tracker.enter(value);
     if (marker) return marker;
-
     try {
-        // Map -> [[key, value], ...], Set -> [value, ...]
-        if (isInstanceOf(value, Map)) {
-            return Array.from(value.entries())
-                .slice(0, ctx.maxArrayLength)
-                .map(([k, v]) => [serializeValue(k, depth + 1, ctx, false), serializeValue(v, depth + 1, ctx, false)]);
-        }
-        return Array.from((value as Set<unknown>).values())
-            .slice(0, ctx.maxArrayLength)
-            .map(v => serializeValue(v, depth + 1, ctx, false));
+        return takeItems(value.values(), ctx.maxArrayLength).map(v => serializeValue(v, depth + 1, ctx, false));
+    } finally {
+        ctx.tracker.leave(value);
+    }
+};
+
+// A field map uses maxProperties. Its nested collections keep their own array limit.
+const serializeMap = (value: Map<unknown, unknown>, depth: number, ctx: WalkContext, limit: number): unknown => {
+    const marker = ctx.tracker.enter(value);
+    if (marker) return marker;
+    try {
+        return takeItems(value.entries(), limit).map(([k, v]) => [serializeValue(k, depth + 1, ctx, false), serializeValue(v, depth + 1, ctx, false)]);
     } finally {
         ctx.tracker.leave(value);
     }

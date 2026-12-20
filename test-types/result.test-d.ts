@@ -42,7 +42,7 @@ describe('mapError type transformation', () => {
         },
         (err): CustomError => ({ code: err.name || 'UNKNOWN', msg: err.message || '' })
     );
-    expectTypeOf(customResult).toEqualTypeOf<Result<never, CustomError>>();
+    expectTypeOf(customResult).toEqualTypeOf<Result<never, CustomError | StdError>>();
 
     // Async with custom error type
     // T is Promise<never>, Error is CustomError
@@ -52,7 +52,7 @@ describe('mapError type transformation', () => {
         },
         (err): CustomError => ({ code: err.name || '', msg: err.message || '' })
     );
-    expectTypeOf(asyncCustom).toEqualTypeOf<Promise<Result<never, CustomError>>>();
+    expectTypeOf(asyncCustom).toEqualTypeOf<Promise<Result<never, CustomError | StdError>>>();
 });
 
 // ============================================================================
@@ -236,10 +236,11 @@ describe('Proper usage patterns with await', () => {
             async () => 'test',
             (err): CustomError => ({ code: err.name, msg: err.message })
         );
-        expectTypeOf(result).toEqualTypeOf<Result<string, CustomError>>();
+        expectTypeOf(result).toEqualTypeOf<Result<string, CustomError | StdError>>();
 
         if (!result.ok) {
-            expectTypeOf(result.error).toEqualTypeOf<CustomError>();
+            expectTypeOf(result.error).toEqualTypeOf<CustomError | StdError>();
+            if (result.error instanceof StdError) return;
             expectTypeOf(result.error.code).toEqualTypeOf<string>();
             expectTypeOf(result.error.msg).toEqualTypeOf<string>();
         }
