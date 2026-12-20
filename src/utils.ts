@@ -76,16 +76,20 @@ export function safeGet(source: unknown, key: string | symbol): unknown {
     }
 }
 
-/**
- * Returns `key`, or the first `${key}_N` (N >= 2) that is not yet an own property of target.
- * Always terminates: each step needs another existing own key, and target has finitely many.
- */
+// Output objects only gain keys during a walk. Resume at the last candidate for each base key.
+const suffixes = new WeakMap<object, Map<string, number>>();
+
 export function freeKey(target: object, key: string): string {
-    let freeKey = key;
-    for (let n = 2; Object.prototype.hasOwnProperty.call(target, freeKey); n++) {
-        freeKey = `${key}_${n}`;
+    if (!Object.hasOwn(target, key)) return key;
+    let cursors = suffixes.get(target);
+    if (!cursors) {
+        cursors = new Map();
+        suffixes.set(target, cursors);
     }
-    return freeKey;
+    let n = cursors.get(key) ?? 2;
+    while (Object.hasOwn(target, `${key}_${n}`)) n++;
+    cursors.set(key, n);
+    return `${key}_${n}`;
 }
 
 /**
@@ -99,14 +103,29 @@ export function addMarker(target: Record<string | symbol, unknown>, key: string,
 /** Keep generated diagnostics within the next walk's marker allowance. */
 export function writeMarkers(target: Record<string | symbol, unknown>, markers: [string, string][], keys: (string | symbol)[], limit: number): void {
     if (!markers.length) return;
-    const room = Math.max(1, limit - keys.filter(isMarkerKey).length);
-    if (markers.length > room) {
-        const overflow = markers.splice(room - 1);
-        const summary = overflow.map(([key, message]) => (key === '_truncated' ? message : `${key}: ${message}`)).join(' | ');
+    const carried = keys.filter(key => isMarkerKey(key) && Object.hasOwn(target, key));
+    const room = limit - carried.length;
+    if (room === 0) {
+        // A user field can share the prefix. Only append to a recognizable diagnostic,
+        // including one carried through a JSON round trip.
+        const last = carried.findLast(key => {
+            const text = target[key];
+            return isString(text) && (text.includes(' exceeds limit (') || text.includes('Aggregate entry budget exhausted'));
+        });
+        if (last !== undefined) {
+            target[last] = [target[last], ...markers.map(markerText)].join(' | ');
+            return;
+        }
+    }
+    if (markers.length > Math.max(1, room)) {
+        const overflow = markers.splice(Math.max(0, room - 1));
+        const summary = overflow.map(markerText).join(' | ');
         markers.push(['_truncated', summary]);
     }
     for (const [key, message] of markers) addMarker(target, key, message);
 }
+
+const markerText = ([key, message]: [string, string]): string => (key === '_truncated' ? message : `${key}: ${message}`);
 
 /** Keys written by addMarker (`_truncated`, `_truncated_2`, `_truncated_items`, ...). */
 export const isMarkerKey = (key: string | symbol): boolean => typeof key === 'string' && (key === '_truncated' || key.startsWith('_truncated_'));
@@ -182,7 +201,8 @@ export function copyPropertiesTo(source: object, target: Record<string | symbol,
         let value = safeGet(source, key);
         if (skipFunctions && typeof value === 'function') continue;
 
-        if (maxArrayLength !== undefined && isArray(value)) {
+        // The normalizer must track the original array before taking its own bounded prefix.
+        if (!normalizeValue && maxArrayLength !== undefined && isArray(value)) {
             const array = value;
             let length: number;
             try {
@@ -197,8 +217,7 @@ export function copyPropertiesTo(source: object, target: Record<string | symbol,
             }
         }
 
-        // Maps and Sets are cut to maxArrayLength entries when normalized or serialized: mark it like an array
-        // (an array was cut and marked above)
+        // Mark collections that will be cut during normalization or serialization.
         const cut = collectionTruncation(value, maxArrayLength ?? Infinity);
         if (cut) markers.push([`_truncated_${String(key)}`, cut]);
 

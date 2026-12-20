@@ -83,7 +83,7 @@ describe('stderr() robustness', () => {
         expect((e.errors as Record<string, StdError>).ok.message).toBe('fine');
     });
 
-    it('falls back to a placeholder when a built-in cannot be read', () => {
+    it('uses a placeholder only for the unreadable built-in', () => {
         class BrokenMap extends Map {
             entries(): never {
                 throw new Error('broken entries');
@@ -91,7 +91,8 @@ describe('stderr() robustness', () => {
         }
         const e = stderr({ message: 'm', data: new BrokenMap() });
         expect(e).toBeInstanceOf(StdError);
-        expect(e.message).toBe('Unknown error (could not normalize value: broken entries)');
+        expect(e.message).toBe('m');
+        expect(e.data).toBe('[Unreadable value]');
     });
 
     it('keeps Date, RegExp, Map and Set metadata', () => {

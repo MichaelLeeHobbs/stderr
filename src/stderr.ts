@@ -9,6 +9,7 @@ import {
     addMarker,
     arrayPrefix,
     takeItems,
+    UNREADABLE,
     boundKeys,
     checkDepthLimit,
     copyPropertiesTo,
@@ -62,6 +63,9 @@ const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: 
     if (marker) return marker;
     try {
         return normalizeObject(input as object, opts, depth, tracker, errorSlot);
+    } catch {
+        // Built-ins behind proxies can pass instanceof but reject method calls.
+        return UNREADABLE;
     } finally {
         tracker.leave(input as object);
     }
