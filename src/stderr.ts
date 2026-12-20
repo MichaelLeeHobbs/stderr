@@ -7,6 +7,8 @@ import type { ErrorRecord, ErrorShape, Primitive } from './types';
 import { isArray, isErrorInstance, isErrorLike, isFunction, isInstanceOf, isObject, isPrimitive, isString, isSymbol } from './types';
 import {
     addMarker,
+    arrayPrefix,
+    takeItems,
     boundKeys,
     checkDepthLimit,
     copyPropertiesTo,
@@ -39,7 +41,7 @@ const defaults: Limits = { maxDepth: MAX_DEPTH, maxProperties: MAX_PROPERTIES, m
 const normalizeProperty = (v: unknown, opts: Limits, depth: number, tracker: VisitTracker): unknown =>
     !isPrimitive(v) ? normalizeUnknown(v, opts, depth + 1, tracker) : isSymbol(v) ? v.toString() : v;
 
-const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: VisitTracker): unknown => {
+const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: VisitTracker, errorSlot = false): unknown => {
     const depthCheck = checkDepthLimit(depth, opts.maxDepth);
     if (depthCheck) return depthCheck;
     if (isPrimitive(input)) return input;
@@ -47,17 +49,17 @@ const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: 
     const marker = tracker.enter(input as object);
     if (marker) return marker;
     try {
-        return normalizeObject(input as object, opts, depth, tracker);
+        return normalizeObject(input as object, opts, depth, tracker, errorSlot);
     } finally {
         tracker.leave(input as object);
     }
 };
 
-const normalizeObject = (input: object, opts: Limits, depth: number, tracker: VisitTracker): unknown => {
+const normalizeObject = (input: object, opts: Limits, depth: number, tracker: VisitTracker, errorSlot: boolean): unknown => {
     if (isArray(input)) {
-        // For arrays, just return the bounded slice - truncation metadata added by caller if needed.
+        if (errorSlot) return aggregateToError(input, opts, depth, tracker);
         // Items go through normalizeProperty, like object values: a primitive is kept at the depth limit.
-        return input.slice(0, opts.maxArrayLength).map(e => normalizeProperty(e, opts, depth, tracker));
+        return arrayPrefix(input, opts.maxArrayLength).map(e => normalizeProperty(e, opts, depth, tracker));
     }
 
     // new String('x') and the like: the value, not one property per character
@@ -68,16 +70,16 @@ const normalizeObject = (input: object, opts: Limits, depth: number, tracker: Vi
     if (isInstanceOf(input, Date)) return new Date(input.getTime());
     if (isInstanceOf(input, RegExp)) return input.toString();
     if (isInstanceOf(input, Map)) {
-        const entries = Array.from(input.entries()).slice(0, opts.maxArrayLength);
+        const entries = takeItems(input.entries(), opts.maxArrayLength);
         return new Map(entries.map(([k, v]) => [normalizeProperty(k, opts, depth, tracker), normalizeProperty(v, opts, depth, tracker)]));
     }
     if (isInstanceOf(input, Set)) {
-        const values = Array.from(input.values()).slice(0, opts.maxArrayLength);
+        const values = takeItems(input.values(), opts.maxArrayLength);
         return new Set(values.map(v => normalizeProperty(v, opts, depth, tracker)));
     }
 
     // Metadata uses the stricter isErrorLike: { name: 'bob' } is data, not an error
-    if (isErrorLike(input)) return normalizeObjectToError(input as ErrorRecord, opts, depth, tracker);
+    if ((errorSlot && isObject(input)) || isErrorLike(input)) return normalizeObjectToError(input as ErrorRecord, opts, depth, tracker);
 
     if (isObject(input)) {
         const normalized: ErrorRecord = {};
@@ -103,13 +105,11 @@ const errorFromPrimitive = (value: Primitive): StdError => {
 };
 
 const convertToErrorShape = (value: unknown, opts: Limits, depth: number, tracker: VisitTracker): ErrorShape => {
-    const normalized = normalizeUnknown(value, opts, depth + 1, tracker);
+    const normalized = normalizeUnknown(value, opts, depth + 1, tracker, true);
     if (isErrorInstance(normalized)) return normalized as ErrorShape;
     if (isPrimitive(normalized)) return errorFromPrimitive(normalized);
-    // An array in an error slot is a list of errors, as for stderr([...])
-    if (isArray(normalized)) return aggregateToError(normalized, opts, depth + 1, tracker);
     if (isInstanceOf(normalized, Date)) return errorFromPrimitive(formatDate(normalized));
-    // Everything else normalizeUnknown returns is an object (Map, Set or plain)
+    // Everything else normalizeUnknown returns is an object (Map or Set)
     return normalizeObjectToError(normalized as ErrorRecord, opts, depth + 1, tracker);
 };
 
@@ -130,26 +130,25 @@ const normalizeErrors = (errors: unknown, opts: Limits, depth: number, tracker: 
 
     if (isInstanceOf(errors, Map)) {
         const normObj: ErrorRecord = {};
-        const entries = Array.from(errors.entries());
-        for (const [key, value] of entries.slice(0, opts.maxProperties)) {
+        const size = errors.size;
+        for (const [key, value] of takeItems(errors.entries(), opts.maxProperties)) {
             const keyStr = unknownToString(key);
             // Same keys as a plain-object map drops: `normObj['__proto__'] = ...` would replace its prototype
             if (CRITICAL_SECURITY_KEYS.has(keyStr) || LEGACY_LEAK_KEYS.has(keyStr)) continue;
             normObj[freeKey(normObj, keyStr)] = toError(value);
         }
-        if (entries.length > opts.maxProperties) {
-            addMarker(normObj, '_truncated', `Property count (${entries.length}) exceeds limit (${opts.maxProperties}), showing first ${opts.maxProperties}`);
+        if (size > opts.maxProperties) {
+            addMarker(normObj, '_truncated', `Property count (${size}) exceeds limit (${opts.maxProperties}), showing first ${opts.maxProperties}`);
         }
         return { errors: normObj };
     }
 
-    const list = isInstanceOf(errors, Set) ? Array.from(errors.values()) : isArray(errors) ? errors : undefined;
-    if (list) {
+    if (isInstanceOf(errors, Set) || isArray(errors)) {
+        const length = isArray(errors) ? errors.length : errors.size;
         const truncated =
-            list.length > opts.maxArrayLength
-                ? `Array length (${list.length}) exceeds limit (${opts.maxArrayLength}), showing first ${opts.maxArrayLength}`
-                : undefined;
-        return { errors: list.slice(0, opts.maxArrayLength).map(toError), truncated };
+            length > opts.maxArrayLength ? `Array length (${length}) exceeds limit (${opts.maxArrayLength}), showing first ${opts.maxArrayLength}` : undefined;
+        const list = isArray(errors) ? arrayPrefix(errors, opts.maxArrayLength) : takeItems(errors.values(), opts.maxArrayLength);
+        return { errors: list.map(toError), truncated };
     }
 
     // isErrorLike, not isErrorShaped: a field called `name` or `message` ({ name: 'required', email: 'invalid' })

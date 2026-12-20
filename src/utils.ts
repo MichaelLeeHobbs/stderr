@@ -17,6 +17,32 @@ export const STANDARD_OBJECT_KEYS = new Set<string>(['toJSON', ...Object.getOwnP
 
 export const DEFAULT_EXCLUDE_KEYS = new Set<string>([...STANDARD_ERROR_KEYS, ...CRITICAL_SECURITY_KEYS, ...STANDARD_OBJECT_KEYS]);
 
+export const UNREADABLE = '[Unreadable value]';
+
+/** Stop before requesting an item beyond the limit, even for a custom iterator. */
+export function takeItems<T>(items: Iterable<T>, limit: number): T[] {
+    const result: T[] = [];
+    for (const item of items) {
+        result.push(item);
+        if (result.length >= limit) break;
+    }
+    return result;
+}
+
+/** Copy a bounded prefix, preserving holes and isolating throwing index getters. */
+export function arrayPrefix(array: unknown[], limit: number): unknown[] {
+    const length = Math.min(array.length, limit);
+    const result = new Array<unknown>(length);
+    for (let i = 0; i < length; i++) {
+        try {
+            if (i in array) result[i] = array[i];
+        } catch {
+            result[i] = UNREADABLE;
+        }
+    }
+    return result;
+}
+
 export interface CopyPropertiesOptions {
     excludeKeys?: Set<string>;
     skipFunctions?: boolean;
@@ -134,7 +160,7 @@ export function copyPropertiesTo(source: object, target: Record<string | symbol,
             let length: number;
             try {
                 length = array.length;
-                if (length > maxArrayLength) value = array.slice(0, maxArrayLength);
+                if (length > maxArrayLength) value = arrayPrefix(array, maxArrayLength);
             } catch {
                 // An array Proxy whose traps throw: as unreadable as a throwing getter
                 continue;

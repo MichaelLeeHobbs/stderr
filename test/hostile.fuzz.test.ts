@@ -1,5 +1,7 @@
 // test/hostile.fuzz.test.ts
 // Property-based tests: random hostile values (see hostile-arbitraries.ts) thrown at stderr(), toJSON(), toString() and tryCatch.
+import { types } from 'node:util';
+import { safeGet } from '../src/utils';
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { stderr, StdError, tryCatch } from '../src';
@@ -38,18 +40,25 @@ function assertPlainJson(v: unknown, path = '$', ancestors = new Set<object>()):
 }
 
 /** Checks the maxProperties/maxArrayLength limits on every object and array of a toJSON() result. */
-function assertBounded(v: unknown, limits: { maxProperties: number; maxArrayLength: number }, path = '$'): void {
+function assertBounded(v: unknown, limits: { maxProperties: number; maxArrayLength: number }, path = '$', source?: unknown, field = false): void {
     if (typeof v !== 'object' || v === null) return;
     if (Array.isArray(v)) {
-        expect(v.length, `${path} length`).toBeLessThanOrEqual(limits.maxArrayLength);
-        v.forEach((item, i) => assertBounded(item, limits, `${path}[${i}]`));
+        // Field Maps serialize as pairs, but only their outer entry count uses maxProperties.
+        const fieldMap = field && types.isMap(source);
+        const limit = fieldMap ? limits.maxProperties : limits.maxArrayLength;
+        expect(v.length, `${path} length`).toBeLessThanOrEqual(limit);
+        if (fieldMap) expect(v).toHaveLength(Math.min(source.size, limit));
+        const items = types.isMap(source) || types.isSet(source) ? Array.from(source as Iterable<unknown>) : source;
+        v.forEach((item, i) => assertBounded(item, limits, `${path}[${i}]`, items == null ? undefined : safeGet(items, String(i))));
         return;
     }
     const keys = Object.keys(v);
     const data = keys.filter(k => !isMarker(k) && !ERROR_FIELDS.has(k));
     expect(data.length, `${path} property count`).toBeLessThanOrEqual(limits.maxProperties);
     expect(keys.filter(isMarker).length, `${path} marker count`).toBeLessThanOrEqual(limits.maxProperties + 1);
-    for (const k of keys) assertBounded((v as Record<string, unknown>)[k], limits, `${path}.${k}`);
+    const record = v as Record<string, unknown>;
+    const isError = typeof record.name === 'string' && typeof record.message === 'string';
+    for (const k of keys) assertBounded(record[k], limits, `${path}.${k}`, source == null ? undefined : safeGet(source, k), isError && k === 'errors');
 }
 
 const depthOf = (v: unknown): number => (typeof v !== 'object' || v === null ? 0 : 1 + Math.max(0, ...Object.values(v).map(depthOf)));
@@ -161,7 +170,7 @@ describe('hostile values: StdError built directly', () => {
         fc.assert(
             fc.property(descArb, limitsArb, (desc, limits) => {
                 const e = new StdError('x', { ...limits, data: build(desc), errors: build(desc) });
-                assertBounded(e.toJSON(), limits);
+                assertBounded(e.toJSON(), limits, '$', e);
             }),
             { numRuns: RUNS }
         );

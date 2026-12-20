@@ -12,7 +12,7 @@ if (parsed.ok) console.log(parsed.value);
 
 declare const anyFn: () => any;
 expectTypeOf(tryCatch(anyFn)).toEqualTypeOf<Result<any, StdError>>();
-expectTypeOf(tryCatch(anyFn, e => ({ code: e.name }))).toEqualTypeOf<Result<any, { code: string }>>();
+expectTypeOf(tryCatch(anyFn, e => ({ code: e.name }))).toEqualTypeOf<Result<any, { code: string } | StdError>>();
 
 // Unchanged behaviour around it
 expectTypeOf(tryCatch(() => 42)).toEqualTypeOf<Result<number, StdError>>();

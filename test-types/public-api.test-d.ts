@@ -111,7 +111,7 @@ expectTypeOf(tryCatch(() => 42)).toEqualTypeOf<Result<number>>();
 expectTypeOf(tryCatch(() => 'x' as const)).toEqualTypeOf<Result<'x'>>();
 expectTypeOf(tryCatch(() => undefined)).toEqualTypeOf<Result<undefined>>();
 expectTypeOf(tryCatch(() => {})).toEqualTypeOf<Result<void>>();
-expectTypeOf(tryCatch(() => 42, toCustom)).toEqualTypeOf<Result<number, Custom>>();
+expectTypeOf(tryCatch(() => 42, toCustom)).toEqualTypeOf<Result<number, Custom | StdError>>();
 expectTypeOf(tryCatch(() => null as unknown)).toEqualTypeOf<Result<unknown>>();
 
 // Never returns
@@ -119,20 +119,20 @@ const throws = (): never => {
     throw new Error('x');
 };
 expectTypeOf(tryCatch(throws)).toEqualTypeOf<Result<never>>();
-expectTypeOf(tryCatch(throws, toCustom)).toEqualTypeOf<Result<never, Custom>>();
+expectTypeOf(tryCatch(throws, toCustom)).toEqualTypeOf<Result<never, Custom | StdError>>();
 
 // Async functions and raw Promises
 expectTypeOf(tryCatch(async () => 42)).toEqualTypeOf<Promise<Result<number>>>();
-expectTypeOf(tryCatch(async () => 42, toCustom)).toEqualTypeOf<Promise<Result<number, Custom>>>();
+expectTypeOf(tryCatch(async () => 42, toCustom)).toEqualTypeOf<Promise<Result<number, Custom | StdError>>>();
 expectTypeOf(tryCatch(() => Promise.resolve('s'))).toEqualTypeOf<Promise<Result<string>>>();
 expectTypeOf(tryCatch(Promise.resolve(42))).toEqualTypeOf<Promise<Result<number>>>();
-expectTypeOf(tryCatch(Promise.resolve(42), toCustom)).toEqualTypeOf<Promise<Result<number, Custom>>>();
+expectTypeOf(tryCatch(Promise.resolve(42), toCustom)).toEqualTypeOf<Promise<Result<number, Custom | StdError>>>();
 expectTypeOf(tryCatch(async (): Promise<never> => throws())).toEqualTypeOf<Promise<Result<never>>>();
 
 // Explicit type arguments
 expectTypeOf(tryCatch<number>(() => 42)).toEqualTypeOf<Result<number>>();
 expectTypeOf(tryCatch<number>(async () => 42)).toEqualTypeOf<Promise<Result<number>>>();
-expectTypeOf(tryCatch<number, Custom>(() => 42, toCustom)).toEqualTypeOf<Result<number, Custom>>();
+expectTypeOf(tryCatch<number, Custom>(() => 42, toCustom)).toEqualTypeOf<Result<number, Custom | StdError>>();
 
 // A function that may or may not return a Promise gives both outcomes
 declare const maybeAsync: () => number | Promise<number>;
@@ -144,11 +144,20 @@ expectTypeOf(tryCatch(anyFn)).toEqualTypeOf<Result<any>>();
 expectTypeOf(tryCatch(() => JSON.parse('1'))).toEqualTypeOf<Result<any>>();
 expectTypeOf(tryCatch(async () => JSON.parse('1'))).toEqualTypeOf<Promise<Result<any>>>();
 
+const mappedString = tryCatch(throws, (): string => {
+    throw new Error('mapper');
+});
+if (!mappedString.ok) {
+    // @ts-expect-error A failed mapper returns StdError, so callers must narrow first.
+    mappedString.error.toUpperCase();
+    if (typeof mappedString.error === 'string') mappedString.error.toUpperCase();
+}
+
 // A function returning a thenable that is not a Promise (PromiseLike, a query builder) is awaited too (T2)
 declare const thenable: PromiseLike<number>;
 expectTypeOf(tryCatch(() => thenable)).toEqualTypeOf<Promise<Result<number>>>();
 expectTypeOf(tryCatch(thenable)).toEqualTypeOf<Promise<Result<number>>>();
-expectTypeOf(tryCatch(() => thenable, toCustom)).toEqualTypeOf<Promise<Result<number, Custom>>>();
+expectTypeOf(tryCatch(() => thenable, toCustom)).toEqualTypeOf<Promise<Result<number, Custom | StdError>>>();
 
 // Invalid calls
 // @ts-expect-error not a function or Promise
