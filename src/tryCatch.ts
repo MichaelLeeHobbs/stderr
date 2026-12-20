@@ -126,14 +126,23 @@ export function tryCatch<T, E = StdError>(
 
         // Read a thenable's method once. A native Promise may shadow then, so use
         // its intrinsic method to observe the actual settlement in that case.
-        const then = isInstanceOf(result, Promise) ? Promise.prototype.then : result?.then;
+        const native = isInstanceOf(result, Promise);
+        const then = native ? Promise.prototype.then : result?.then;
         if (typeof then === 'function') {
             const failAsync = (e: unknown): Failure<E | StdError> => fail(e, failAsync);
             // A fresh wrapper keeps adoption asynchronous and prevents Promise.resolve
             // from returning an input Promise with an overridden then method.
             const adopted = Promise.resolve<T>({
                 then(resolve, reject) {
-                    return Reflect.apply(then, result, [resolve, reject]);
+                    try {
+                        return Reflect.apply(then, result, [resolve, reject]);
+                    } catch (error) {
+                        // Promise proxies pass instanceof but lack native slots. A bound then can still observe settlement.
+                        if (!native) throw error;
+                        const fallback = result.then;
+                        if (typeof fallback !== 'function' || fallback === then) throw error;
+                        return Reflect.apply(fallback, result, [resolve, reject]);
+                    }
                 },
             });
             return adopted.then(succeed, failAsync);
