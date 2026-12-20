@@ -127,6 +127,11 @@ Key points:
     - `maxProperties` (default `1000`, range `1–100000`)
     - `maxArrayLength` (default `10000`, range `1–1000000`)
 
+During normalization, all aggregate collections share a budget of 100,000 entries or the larger of the configured
+`maxArrayLength` and `maxProperties`, whichever is greatest. Each collection reserves its entries before its children
+are processed. A `_truncated` message indicates when that budget runs out. If several cuts need to share a marker,
+their messages are joined with `|`.
+
 See **[Best Practices – Normalization & Limits](./docs/BestPractices.md#performance-tips)** for detailed guidance and examples.
 
 ### `StdError`
