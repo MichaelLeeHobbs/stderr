@@ -1,6 +1,18 @@
 // src/utils.ts
 import { StdError } from './StdError';
-import { isArray, isErrorShaped, isInstanceOf, isPrimitive, isSymbol, ownKeysOrEmpty, Primitive } from './types';
+import {
+    isArray,
+    isErrorInstance,
+    isErrorLike,
+    isObject,
+    isString,
+    isErrorShaped,
+    isInstanceOf,
+    isPrimitive,
+    isSymbol,
+    ownKeysOrEmpty,
+    Primitive,
+} from './types';
 import { LEGACY_LEAK_KEYS, MAX_REPEATED_REFERENCES } from './constants';
 
 /**
@@ -50,6 +62,7 @@ export interface CopyPropertiesOptions {
     normalizeValue?: (value: unknown) => unknown;
     maxProperties?: number;
     maxArrayLength?: number;
+    errorsCut?: string;
 }
 
 /**
@@ -81,6 +94,18 @@ export function freeKey(target: object, key: string): string {
  */
 export function addMarker(target: Record<string | symbol, unknown>, key: string, message: string): void {
     target[freeKey(target, key)] = message;
+}
+
+/** Keep generated diagnostics within the next walk's marker allowance. */
+export function writeMarkers(target: Record<string | symbol, unknown>, markers: [string, string][], keys: (string | symbol)[], limit: number): void {
+    if (!markers.length) return;
+    const room = Math.max(1, limit - keys.filter(isMarkerKey).length);
+    if (markers.length > room) {
+        const overflow = markers.splice(room - 1);
+        const summary = overflow.map(([key, message]) => (key === '_truncated' ? message : `${key}: ${message}`)).join(' | ');
+        markers.push(['_truncated', summary]);
+    }
+    for (const [key, message] of markers) addMarker(target, key, message);
 }
 
 /** Keys written by addMarker (`_truncated`, `_truncated_2`, `_truncated_items`, ...). */
@@ -118,15 +143,17 @@ export type Limits = Record<keyof typeof LIMIT_RANGES, number>;
 export const LIMIT_NAMES = Object.keys(LIMIT_RANGES) as (keyof Limits)[];
 
 /** Validates a numeric limit option. undefined means "not set". */
-function validateLimit(name: keyof Limits, value: number | undefined): void {
-    if (value === undefined) return;
+function validateLimit(name: keyof Limits, value: number): void {
     const [min, max] = LIMIT_RANGES[name];
     if (!Number.isInteger(value)) throw new TypeError(`${name} must be an integer, got: ${typeof value === 'number' ? value : typeof value}`);
     if (value < min || value > max) throw new RangeError(`${name} must be between ${min} and ${max}, got: ${value}`);
 }
 
 export function validateLimits(limits: Partial<Limits>): void {
-    for (const name of LIMIT_NAMES) validateLimit(name, limits[name]);
+    for (const name of LIMIT_NAMES) {
+        const value = limits[name];
+        if (value !== undefined) validateLimit(name, value);
+    }
 }
 
 /** Validates `value` and stores it as `store[name]`. */
@@ -188,7 +215,8 @@ export function copyPropertiesTo(source: object, target: Record<string | symbol,
     }
 
     // Markers go last so they never overwrite (or get overwritten by) a user property of the same name
-    for (const [key, message] of markers) addMarker(target, key, message);
+    if (options.errorsCut) markers.push(['_truncated', options.errorsCut]);
+    writeMarkers(target, markers, boundedKeys, maxProperties ?? Infinity);
 }
 
 /**
@@ -251,7 +279,24 @@ export function getCustomKeys(obj: object, options: GetCustomKeysOptions = {}): 
     });
 }
 
-export const formatDate = (date: Date): string => (Number.isNaN(date.getTime()) ? 'Invalid Date' : date.toISOString());
+export const formatDate = (date: Date): string => (Number.isNaN(Date.prototype.getTime.call(date)) ? 'Invalid Date' : Date.prototype.toISOString.call(date));
+
+export const formatRegExp = (pattern: RegExp): string => RegExp.prototype.toString.call(pattern);
+
+// Validation fields may themselves be named name, message or stack.
+export const isErrorsMap = (value: unknown): value is object => {
+    if (
+        !isObject(value) ||
+        isArray(value) ||
+        isErrorInstance(value) ||
+        isInstanceOf(value, Map) ||
+        isInstanceOf(value, Set) ||
+        isInstanceOf(value, Date) ||
+        isInstanceOf(value, RegExp)
+    )
+        return false;
+    return !isErrorLike(value) || !isString(safeGet(value, 'message')) || !(isString(safeGet(value, 'name')) || isString(safeGet(value, 'stack')));
+};
 
 export function checkDepthLimit(depth: number, maxDepth: number): string | null {
     return depth >= maxDepth ? `[Max depth of ${maxDepth} reached]` : null;
@@ -276,6 +321,17 @@ export class VisitTracker {
         this.visited.add(value);
         this.ancestors.add(value);
         return null;
+    }
+
+    /** Track the original container even when walking a bounded copy of its entries. */
+    visitContainer<T>(value: object, walk: () => T): T | string {
+        const marker = this.enter(value);
+        if (marker) return marker;
+        try {
+            return walk();
+        } finally {
+            this.leave(value);
+        }
     }
 
     leave(value: object): void {

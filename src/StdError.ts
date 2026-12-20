@@ -2,7 +2,6 @@
 
 import { ErrorRecord, ErrorShape, isArray, isErrorLike, isErrorShaped, isInstanceOf, isObject, isPrimitive, isString, isSymbol } from './types';
 import {
-    addMarker,
     arrayPrefix,
     takeItems,
     UNREADABLE,
@@ -12,6 +11,9 @@ import {
     collectionTruncation,
     copyPropertiesTo,
     formatDate,
+    formatRegExp,
+    isErrorsMap,
+    writeMarkers,
     freeKey,
     getCustomKeys,
     isMarkerKey,
@@ -321,9 +323,15 @@ const formatCause = (cause: unknown, depth: number, ctx: WalkContext): string =>
 /**
  * Formats the errors property (array or object)
  */
-const formatErrors = (errors: unknown, depth: number, ctx: WalkContext): string => guarded(() => formatErrorsUnguarded(errors, depth, ctx));
+const formatErrors = (errors: unknown, depth: number, ctx: WalkContext): string =>
+    guarded(() => {
+        if (isArray(errors) || isInstanceOf(errors, Set) || isInstanceOf(errors, Map) || isErrorsMap(errors)) {
+            return ctx.tracker.visitContainer(errors, () => formatErrorsUnguarded(errors, depth, ctx));
+        }
+        return formatValue(errors, depth, ctx);
+    });
 
-const formatErrorsUnguarded = (errors: unknown, depth: number, ctx: WalkContext): string => {
+const formatErrorsUnguarded = (errors: object, depth: number, ctx: WalkContext): string => {
     const indent = '  '.repeat(depth);
 
     // No depth check for the container: each item is checked (a primitive is still shown), as toJSON() does
@@ -354,16 +362,11 @@ const formatErrorsUnguarded = (errors: unknown, depth: number, ctx: WalkContext)
     }
 
     // A plain object of errors keyed by field, as serializeErrors() reads it
-    if (isErrorsMap(errors)) {
-        const { keys, truncated } = boundKeys(Object.keys(errors), ctx.maxProperties);
-        if (keys.length === 0) return '{}';
-        const items = keys.map(key => formatItem(key, safeGet(errors, key)));
-        if (truncated) items.push(`${indent}  _truncated: '${truncated}'`);
-        return '{\n' + items.join('\n') + `\n${indent}}`;
-    }
-
-    // A single error (AggregateError style) or a plain value
-    return formatValue(errors, depth, ctx);
+    const { keys, truncated } = boundKeys(Object.keys(errors), ctx.maxProperties);
+    if (keys.length === 0) return '{}';
+    const items = keys.map(key => formatItem(key, safeGet(errors, key)));
+    if (truncated) items.push(`${indent}  _truncated: '${truncated}'`);
+    return '{\n' + items.join('\n') + `\n${indent}}`;
 };
 
 /**
@@ -379,7 +382,7 @@ const formatValueUnguarded = (value: unknown, depth: number, ctx: WalkContext): 
     if (depthMsg) return depthMsg;
 
     if (isInstanceOf(value, Date)) return formatDate(value);
-    if (isInstanceOf(value, RegExp)) return value.toString();
+    if (isInstanceOf(value, RegExp)) return formatRegExp(value);
     if (isInstanceOf(value, Map)) return `Map(${value.size})`;
     if (isInstanceOf(value, Set)) return `Set(${value.size})`;
 
@@ -487,7 +490,10 @@ const serializeErrors = (errors: unknown, depth: number, ctx: WalkContext): unkn
         // The items of a list or a map sit one level down, as in toString()
         if (isErrorsMap(errors)) return serializeObject(errors, depth, ctx, true);
         if (isArray(errors)) return serializeArray(errors, depth + 1, ctx, true);
-        if (isInstanceOf(errors, Set)) return serializeArray(takeItems(errors.values(), ctx.maxArrayLength), depth + 1, ctx, true);
+        if (isInstanceOf(errors, Set))
+            return ctx.tracker.visitContainer(errors, () =>
+                takeItems(errors.values(), ctx.maxArrayLength).map(item => serializeValue(item, depth + 1, ctx, true))
+            );
         if (isInstanceOf(errors, Map)) return serializeMap(errors, depth, ctx, ctx.maxProperties);
         // A single error (AggregateError style) or other value is itself the item
         return serializeValue(errors, depth + 1, ctx, true);
@@ -496,16 +502,12 @@ const serializeErrors = (errors: unknown, depth: number, ctx: WalkContext): unkn
 /**
  * Adds the `_truncated` messages, then the `_truncated_<key>` cuts, after the properties are written. Together with
  * the markers carried over in `keptKeys` they stay within maxProperties + 1, as boundKeys() allows: one walk adds
- * at most that many, whatever an input carries. A cut left out is still shown as a shorter array.
+ * at most that many, whatever an input carries. Excess messages share the last marker.
  */
 const addMarkers = (result: ErrorRecord, keptKeys: (string | symbol)[], ctx: WalkContext, messages: (string | undefined)[], cuts: [string, string][]): void => {
     const all: [string, string][] = [...messages.filter(isString).map((m): [string, string] => ['_truncated', m]), ...cuts];
-    const room = ctx.maxProperties + 1 - keptKeys.filter(isMarkerKey).length;
-    for (const [key, message] of all.slice(0, Math.max(0, room))) addMarker(result, key, message);
+    writeMarkers(result, all, keptKeys, ctx.maxProperties);
 };
-
-/** A plain object in the `errors` slot: a map of errors keyed by field. */
-const isErrorsMap = (errors: unknown): errors is object => isObject(errors) && !isArray(errors) && !isErrorLike(errors) && !isBuiltIn(errors);
 
 /**
  * The `_truncated_<key>` marker for a value that serializing cuts (an array, Map or Set over maxArrayLength).
@@ -519,9 +521,6 @@ const newCut = (source: object, key: string, value: unknown, ctx: WalkContext): 
     const cut = collectionTruncation(value, ctx.maxArrayLength);
     return cut ? [markerKey, cut] : undefined;
 };
-
-/** Date, RegExp, Map and Set: objects whose state is not in own properties. */
-const isBuiltIn = (value: unknown): boolean => isInstanceOf(value, Date) || isInstanceOf(value, RegExp) || isInstanceOf(value, Map) || isInstanceOf(value, Set);
 
 const guarded = <T>(fn: () => T): T | string => {
     try {
@@ -565,7 +564,7 @@ const serializeValueUnguarded = (value: unknown, depth: number, ctx: WalkContext
     if (typeof value === 'function') return undefined; // Functions are not serializable
 
     if (isInstanceOf(value, Date)) return formatDate(value);
-    if (isInstanceOf(value, RegExp)) return value.toString();
+    if (isInstanceOf(value, RegExp)) return formatRegExp(value);
 
     // Error-shaped objects (serializeError does its own cycle tracking)
     if (lenient ? isErrorShaped(value) : isErrorLike(value)) return serializeError(value as ErrorShape, depth, ctx);

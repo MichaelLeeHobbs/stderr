@@ -14,6 +14,8 @@ import {
     copyPropertiesTo,
     CRITICAL_SECURITY_KEYS,
     formatDate,
+    formatRegExp,
+    isErrorsMap,
     freeKey,
     getCustomKeys,
     isMarkerKey,
@@ -38,10 +40,20 @@ export interface NormalizeOptions {
 // Backing values for the validated stderr.maxDepth / maxProperties / maxArrayLength accessors
 const defaults: Limits = { maxDepth: MAX_DEPTH, maxProperties: MAX_PROPERTIES, maxArrayLength: MAX_ARRAY_LENGTH };
 
-const normalizeProperty = (v: unknown, opts: Limits, depth: number, tracker: VisitTracker): unknown =>
+// Reserve slots before recursing so siblings share one budget, including primitive entries.
+class NormalizationTracker extends VisitTracker {
+    remaining: number;
+
+    constructor(opts: Limits) {
+        super();
+        this.remaining = Math.max(100_000, opts.maxArrayLength, opts.maxProperties);
+    }
+}
+
+const normalizeProperty = (v: unknown, opts: Limits, depth: number, tracker: NormalizationTracker): unknown =>
     !isPrimitive(v) ? normalizeUnknown(v, opts, depth + 1, tracker) : isSymbol(v) ? v.toString() : v;
 
-const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: VisitTracker, errorSlot = false): unknown => {
+const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: NormalizationTracker, errorSlot = false): unknown => {
     const depthCheck = checkDepthLimit(depth, opts.maxDepth);
     if (depthCheck) return depthCheck;
     if (isPrimitive(input)) return input;
@@ -55,9 +67,9 @@ const normalizeUnknown = (input: unknown, opts: Limits, depth: number, tracker: 
     }
 };
 
-const normalizeObject = (input: object, opts: Limits, depth: number, tracker: VisitTracker, errorSlot: boolean): unknown => {
+const normalizeObject = (input: object, opts: Limits, depth: number, tracker: NormalizationTracker, errorSlot: boolean): unknown => {
+    if (errorSlot && (isArray(input) || isInstanceOf(input, Map) || isInstanceOf(input, Set))) return aggregateToError(input, opts, depth, tracker);
     if (isArray(input)) {
-        if (errorSlot) return aggregateToError(input, opts, depth, tracker);
         // Items go through normalizeProperty, like object values: a primitive is kept at the depth limit.
         return arrayPrefix(input, opts.maxArrayLength).map(e => normalizeProperty(e, opts, depth, tracker));
     }
@@ -67,8 +79,8 @@ const normalizeObject = (input: object, opts: Limits, depth: number, tracker: Vi
     if (boxed !== undefined) return isSymbol(boxed) ? boxed.toString() : boxed;
 
     // Built-ins whose state is not in own properties would otherwise collapse to {}
-    if (isInstanceOf(input, Date)) return new Date(input.getTime());
-    if (isInstanceOf(input, RegExp)) return input.toString();
+    if (isInstanceOf(input, Date)) return new Date(Date.prototype.getTime.call(input));
+    if (isInstanceOf(input, RegExp)) return formatRegExp(input);
     if (isInstanceOf(input, Map)) {
         const entries = takeItems(input.entries(), opts.maxArrayLength);
         return new Map(entries.map(([k, v]) => [normalizeProperty(k, opts, depth, tracker), normalizeProperty(v, opts, depth, tracker)]));
@@ -104,17 +116,21 @@ const errorFromPrimitive = (value: Primitive): StdError => {
     return e;
 };
 
-const convertToErrorShape = (value: unknown, opts: Limits, depth: number, tracker: VisitTracker): ErrorShape => {
+const convertToErrorShape = (value: unknown, opts: Limits, depth: number, tracker: NormalizationTracker): ErrorShape => {
     const normalized = normalizeUnknown(value, opts, depth + 1, tracker, true);
     if (isErrorInstance(normalized)) return normalized as ErrorShape;
     if (isPrimitive(normalized)) return errorFromPrimitive(normalized);
-    if (isInstanceOf(normalized, Date)) return errorFromPrimitive(formatDate(normalized));
-    // Everything else normalizeUnknown returns is an object (Map or Set)
-    return normalizeObjectToError(normalized as ErrorRecord, opts, depth + 1, tracker);
+    return errorFromPrimitive(formatDate(normalized as Date));
 };
 
-const aggregateToError = (errors: unknown[], opts: Limits, depth: number, tracker: VisitTracker): ErrorShape =>
-    normalizeObjectToError({ errors, name: 'AggregateError', message: 'AggregateError' }, opts, depth, tracker);
+const aggregateToError = (errors: unknown[] | Map<unknown, unknown> | Set<unknown>, opts: Limits, depth: number, tracker: NormalizationTracker): StdError => {
+    // Already tracked by normalizeUnknown or normalizeRoot.
+    const normalized = normalizeCollection(errors, opts, depth, tracker);
+    const result = new StdError('AggregateError', { name: 'AggregateError', ...opts, errors: normalized.errors });
+    delete result.stack;
+    if (normalized.truncated) addMarker(result, '_truncated', normalized.truncated);
+    return result;
+};
 
 interface NormalizedErrors {
     errors: ErrorShape[] | ErrorRecord;
@@ -125,19 +141,32 @@ interface NormalizedErrors {
 }
 
 /** Normalizes an `errors` field: a list (Array or Set), a map keyed by field (Map or plain object), or a single error. */
-const normalizeErrors = (errors: unknown, opts: Limits, depth: number, tracker: VisitTracker): NormalizedErrors => {
+const normalizeErrors = (errors: unknown, opts: Limits, depth: number, tracker: NormalizationTracker): NormalizedErrors => {
+    if (!isArray(errors) && !isInstanceOf(errors, Set) && !isInstanceOf(errors, Map) && !isErrorsMap(errors)) {
+        return { errors: [convertToErrorShape(errors, opts, depth, tracker)], single: true };
+    }
+    const result = tracker.visitContainer(errors, () => normalizeCollection(errors, opts, depth, tracker));
+    return isString(result) ? { errors: [errorFromPrimitive(result)] } : result;
+};
+
+const normalizeCollection = (errors: object, opts: Limits, depth: number, tracker: NormalizationTracker): NormalizedErrors => {
     const toError = (value: unknown) => convertToErrorShape(value, opts, depth, tracker);
+    const exhausted = 'Aggregate entry budget exhausted';
+    if (!tracker.remaining) return { errors: isArray(errors) || isInstanceOf(errors, Set) ? [] : {}, truncated: exhausted };
 
     if (isInstanceOf(errors, Map)) {
         const normObj: ErrorRecord = {};
         const size = errors.size;
-        for (const [key, value] of takeItems(errors.entries(), opts.maxProperties)) {
+        const entries = takeItems(errors.entries(), Math.min(opts.maxProperties, tracker.remaining));
+        tracker.remaining -= entries.length;
+        for (const [key, value] of entries) {
             const keyStr = unknownToString(key);
             // Same keys as a plain-object map drops: `normObj['__proto__'] = ...` would replace its prototype
             if (CRITICAL_SECURITY_KEYS.has(keyStr) || LEGACY_LEAK_KEYS.has(keyStr)) continue;
             normObj[freeKey(normObj, keyStr)] = toError(value);
         }
-        if (size > opts.maxProperties) {
+        if (entries.length < Math.min(size, opts.maxProperties)) addMarker(normObj, '_truncated', exhausted);
+        else if (size > opts.maxProperties) {
             addMarker(normObj, '_truncated', `Property count (${size}) exceeds limit (${opts.maxProperties}), showing first ${opts.maxProperties}`);
         }
         return { errors: normObj };
@@ -145,32 +174,31 @@ const normalizeErrors = (errors: unknown, opts: Limits, depth: number, tracker: 
 
     if (isInstanceOf(errors, Set) || isArray(errors)) {
         const length = isArray(errors) ? errors.length : errors.size;
+        const limit = Math.min(opts.maxArrayLength, tracker.remaining);
+        const list = isArray(errors) ? arrayPrefix(errors, limit) : takeItems(errors.values(), limit);
+        tracker.remaining -= list.length;
         const truncated =
-            length > opts.maxArrayLength ? `Array length (${length}) exceeds limit (${opts.maxArrayLength}), showing first ${opts.maxArrayLength}` : undefined;
-        const list = isArray(errors) ? arrayPrefix(errors, opts.maxArrayLength) : takeItems(errors.values(), opts.maxArrayLength);
+            length <= limit ? undefined : limit < opts.maxArrayLength ? exhausted : `Array length (${length}) exceeds limit (${limit}), showing first ${limit}`;
         return { errors: list.map(toError), truncated };
     }
 
-    // isErrorLike, not isErrorShaped: a field called `name` or `message` ({ name: 'required', email: 'invalid' })
-    // does not make the map an error.
-    if (isObject(errors) && !isErrorLike(errors)) {
-        const normObj: ErrorRecord = {};
-        const { keys, truncated } = boundKeys(getCustomKeys(errors, { includeNonEnumerable: true, excludeKeys: new Set() }), opts.maxProperties);
-        for (const key of keys) {
-            const value = safeGet(errors, key);
-            // A carried-over truncation marker stays a string
-            // Distinct symbols can share a description (Symbol('id') twice): keep both instead of overwriting
-            const field = isSymbol(key) ? freeKey(normObj, key.toString()) : key;
-            normObj[field] = isMarkerKey(key) && isString(value) ? value : toError(value);
-        }
-        if (truncated) addMarker(normObj, '_truncated', truncated);
-        return { errors: normObj };
+    const normObj: ErrorRecord = {};
+    const { keys, truncated } = boundKeys(getCustomKeys(errors, { includeNonEnumerable: true, excludeKeys: new Set() }), opts.maxProperties);
+    const kept = keys.slice(0, tracker.remaining);
+    tracker.remaining -= kept.length;
+    for (const key of kept) {
+        const value = safeGet(errors, key);
+        // A carried-over truncation marker stays a string
+        // Distinct symbols can share a description (Symbol('id') twice): keep both instead of overwriting
+        const field = isSymbol(key) ? freeKey(normObj, key.toString()) : key;
+        normObj[field] = isMarkerKey(key) && isString(value) ? value : toError(value);
     }
-
-    return { errors: [toError(errors)], single: true };
+    if (kept.length < keys.length) addMarker(normObj, '_truncated', exhausted);
+    else if (truncated) addMarker(normObj, '_truncated', truncated);
+    return { errors: normObj };
 };
 
-const normalizeObjectToError = (input: ErrorRecord, opts: Limits, depth: number, tracker: VisitTracker): ErrorShape => {
+const normalizeObjectToError = (input: ErrorRecord, opts: Limits, depth: number, tracker: NormalizationTracker): ErrorShape => {
     const depthCheck = checkDepthLimit(depth, opts.maxDepth);
     /* node:coverage ignore next 1 - failsafe, will always be caught before this point */
     if (depthCheck) return new StdError(depthCheck, { maxDepth: opts.maxDepth });
@@ -202,15 +230,13 @@ const normalizeObjectToError = (input: ErrorRecord, opts: Limits, depth: number,
     else delete e.stack;
 
     copyPropertiesTo(input, e, {
+        errorsCut: normalized?.truncated,
         skipFunctions: true,
         convertSymbolKeys: true,
         maxProperties: opts.maxProperties,
         maxArrayLength: opts.maxArrayLength,
         normalizeValue: v => normalizeProperty(v, opts, depth, tracker),
     });
-
-    // Added after the copy so a user property named `_truncated` cannot overwrite it
-    if (normalized?.truncated) addMarker(e, '_truncated', normalized.truncated);
 
     return e;
 };
@@ -243,7 +269,7 @@ const stderr = ((input: unknown, options: NormalizeOptions = {}): StdError => {
         maxProperties: options.maxProperties ?? defaults.maxProperties,
         maxArrayLength: options.maxArrayLength ?? defaults.maxArrayLength,
     };
-    const tracker = new VisitTracker();
+    const tracker = new NormalizationTracker(opts);
 
     let result: StdError;
     try {
@@ -257,17 +283,17 @@ const stderr = ((input: unknown, options: NormalizeOptions = {}): StdError => {
     return result;
 }) as Stderr;
 
-const normalizeRoot = (input: unknown, opts: Limits, tracker: VisitTracker): StdError => {
+const normalizeRoot = (input: unknown, opts: Limits, tracker: NormalizationTracker): StdError => {
     if (isPrimitive(input)) return errorFromPrimitive(input);
     const boxed = unbox(input as object);
     if (boxed !== undefined) return errorFromPrimitive(boxed);
     // Built-ins whose value is not in own properties: their text, as for a Date or RegExp cause
     if (isInstanceOf(input, Date)) return errorFromPrimitive(formatDate(input));
-    if (isInstanceOf(input, RegExp)) return errorFromPrimitive(input.toString());
+    if (isInstanceOf(input, RegExp)) return errorFromPrimitive(formatRegExp(input));
 
-    tracker.hold(input as object);
     if (isFunction(input)) return errorFromPrimitive(unknownToString(input));
-    if (isArray(input)) return aggregateToError(input, opts, 0, tracker) as StdError;
+    tracker.hold(input as object);
+    if (isArray(input)) return aggregateToError(input, opts, 0, tracker);
     return normalizeObjectToError(input as ErrorRecord, opts, 0, tracker) as StdError;
 };
 
